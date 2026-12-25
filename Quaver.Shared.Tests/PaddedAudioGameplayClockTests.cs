@@ -3,7 +3,8 @@ using ManagedBass;
 using ManagedBass.Fx;
 using Microsoft.Xna.Framework;
 using Quaver.Shared.Gameplay.Clocks;
-using Quaver.Shared.Gameplay.Clocks.Audio;
+using Wobble.Audio;
+using Wobble.Audio.Tracks;
 using Xunit;
 using LinuxLibrary = Wobble.Platform.Linux.NativeLibrary;
 
@@ -61,11 +62,12 @@ public sealed class PaddedAudioGameplayClockTests : IClassFixture<PaddedAudioGam
             writer.Write("data"u8);
             writer.Write(Data.Length);
             writer.Write(Data);
-            Assert.True(Bass.Init(0, 48000), Bass.LastError.ToString());
+            AudioManager.Initialize(null, null, 0);
         }
 
         public void Dispose()
         {
+            AudioManager.Tracks.Clear();
             Bass.Free();
             File.Delete(Path);
         }
@@ -76,21 +78,76 @@ public sealed class PaddedAudioGameplayClockTests : IClassFixture<PaddedAudioGam
     [InlineData(0, 0)]
     public void VirtualWavePreservesEverySourceByte(int prefix, int suffix)
     {
-        using var wave = new PaddedWaveStream(device.Path, prefix, suffix);
+        using var track = new AudioTrack(device.Path, new AudioPadding(prefix, suffix));
+        Assert.Equal(prefix, track.Padding.Prefix);
+        Assert.Equal(suffix, track.Padding.Suffix);
+        Assert.Equal(1000, track.ContentLength, 6);
+        Assert.Equal(prefix + 1000 + suffix, track.Length, 6);
+        var source = BassFx.TempoGetSource(track.Stream);
         var expected = new byte[(prefix + 1000 + suffix) * BytesPerMs];
         device.Data.CopyTo(expected, prefix * BytesPerMs);
-        Assert.Equal(expected.Length, Bass.ChannelGetLength(wave.Stream));
+        Assert.Equal(expected.Length, Bass.ChannelGetLength(source));
         var actual = new byte[expected.Length];
-        Assert.Equal(actual.Length, Bass.ChannelGetData(wave.Stream, actual, actual.Length));
+        Assert.Equal(actual.Length, Bass.ChannelGetData(source, actual, actual.Length));
         Assert.Equal(expected, actual);
 
         var slice = new byte[BytesPerMs];
         foreach (var time in new[] { prefix + 999, prefix, prefix + 500, 0 })
         {
-            Assert.True(Bass.ChannelSetPosition(wave.Stream, time * BytesPerMs));
-            Assert.Equal(slice.Length, Bass.ChannelGetData(wave.Stream, slice, slice.Length));
+            Assert.True(Bass.ChannelSetPosition(source, time * BytesPerMs));
+            Assert.Equal(slice.Length, Bass.ChannelGetData(source, slice, slice.Length));
             Assert.True(slice.AsSpan().SequenceEqual(expected.AsSpan(time * BytesPerMs, slice.Length)));
         }
+    }
+
+    [Fact]
+    public void DisposingTrackReleasesBothOutputAndVirtualWave()
+    {
+        var track = new AudioTrack(device.Path, new AudioPadding(200, 500));
+        Assert.False(track.AutoDispose);
+        var output = track.Stream;
+        var source = BassFx.TempoGetSource(output);
+        Assert.NotEqual(0, source);
+        track.Dispose();
+        track.Dispose();
+        Assert.Equal(-1, Bass.ChannelGetLength(output));
+        Assert.Equal(-1, Bass.ChannelGetLength(source));
+    }
+
+    [Fact]
+    public void OrdinaryTrackStillUsesItsOriginalTimeline()
+    {
+        using var track = new AudioTrack(device.Path);
+        Assert.True(track.AutoDispose);
+        Assert.Equal(default, track.Padding);
+        Assert.Equal(1000, track.Length, 6);
+        Assert.Equal(track.Length, track.ContentLength);
+        track.Seek(250);
+        Assert.Equal(250, track.Time, 6);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MemorySourcesExposeFrameAlignedPaddingAndStreamSeekEvents(bool useStream)
+    {
+        var bytes = File.ReadAllBytes(device.Path);
+        var padding = new AudioPadding(100.003, 200.004);
+        using var input = new MemoryStream(bytes);
+        using IAudioTrack track = useStream ? new AudioTrack(input, padding) : new AudioTrack(bytes, padding);
+        Assert.Contains(track, AudioManager.Tracks);
+        Assert.Equal(100, track.Padding.Prefix);
+        Assert.Equal(200, track.Padding.Suffix);
+        double? seekTime = null;
+        track.Seeked += (_, e) => seekTime = e.CurrentTime;
+        var clock = new PaddedAudioGameplayClock(track, -50);
+        Assert.Equal(-50, clock.RawTime);
+        Assert.Equal(50, seekTime);
+        clock.Seek(1100);
+        Assert.Equal(1200, seekTime);
+        Assert.Equal(1100, clock.RawTime);
+        Assert.Equal(1000, clock.SongLength, 6);
+        Assert.Equal(1200, clock.EndTime, 6);
     }
 
     [Theory]
@@ -99,26 +156,28 @@ public sealed class PaddedAudioGameplayClockTests : IClassFixture<PaddedAudioGam
     [InlineData(1.5)]
     public void TempoAndSeeksUseMapMilliseconds(double rate)
     {
-        using var clock = new PaddedAudioGameplayClock(device.Path, -3000 * rate, rate,
-            false, 5000, 5000, BassFlags.Decode);
+        using var track = new AudioTrack(device.Path, new AudioPadding(5000, 5000));
+        track.ApplyRate(false);
+        var clock = new PaddedAudioGameplayClock(track, -3000 * rate);
+        clock.SetRate(rate);
         Assert.Equal(-5000, clock.StartTime);
         Assert.Equal(1000, clock.SongLength);
         Assert.Equal(6000, clock.EndTime);
         Assert.Equal(rate, clock.Rate);
-        Read(clock, 3000);
+        Read(track, clock, 3000);
         Assert.Equal(0, clock.RawTime, 5);
 
         foreach (var time in new[] { 500, 1200, -2000, 0, -5000 })
         {
             clock.Seek(time);
-            Assert.Equal(time * BytesPerMs + 5000L * BytesPerMs, Bass.ChannelGetPosition(clock.Stream));
-            Read(clock, 100);
+            Assert.Equal(time * BytesPerMs + 5000L * BytesPerMs, Bass.ChannelGetPosition(track.Stream));
+            Read(track, clock, 100);
             Assert.Equal(time + 100 * rate, clock.RawTime, 5);
         }
 
         clock.SetRate(1);
         clock.Seek(-100);
-        Read(clock, 200);
+        Read(track, clock, 200);
         Assert.Equal(100, clock.RawTime, 5);
         Assert.Throws<ArgumentOutOfRangeException>(() => clock.Seek(-5001));
         Assert.Throws<ArgumentOutOfRangeException>(() => clock.Seek(6001));
@@ -128,44 +187,48 @@ public sealed class PaddedAudioGameplayClockTests : IClassFixture<PaddedAudioGam
     [Fact]
     public void RateChangesKeepCurrentPositionAndSeekCanReachBothEnds()
     {
-        using var clock = new PaddedAudioGameplayClock(device.Path, -2000, 1, false, 2000, 1000, BassFlags.Decode);
-        Read(clock, 500);
+        using var track = new AudioTrack(device.Path, new AudioPadding(2000, 1000));
+        track.ApplyRate(false);
+        var clock = new PaddedAudioGameplayClock(track, -2000);
+        Read(track, clock, 500);
         clock.SetRate(1.5);
         clock.Update(new GameTime());
         Assert.Equal(-1500, clock.RawTime, 5);
-        Read(clock, 1000);
+        Read(track, clock, 1000);
         Assert.Equal(0, clock.RawTime, 5);
         clock.SetRate(0.75);
-        Read(clock, 1000);
+        Read(track, clock, 1000);
         Assert.Equal(750, clock.RawTime, 5);
         clock.Seek(clock.EndTime - 1000d / 48000);
-        Assert.Equal(4000L * BytesPerMs - 4, Bass.ChannelGetPosition(clock.Stream));
+        Assert.Equal(4000L * BytesPerMs - 4, Bass.ChannelGetPosition(track.Stream));
         clock.Seek(clock.EndTime);
         clock.Update(new GameTime());
         Assert.Equal(clock.EndTime, clock.RawTime);
         clock.Seek(clock.StartTime);
-        Read(clock, 100);
+        Read(track, clock, 100);
         Assert.Equal(-1925, clock.RawTime, 5);
     }
 
     [Fact]
     public void PitchModeChangesFrequencyWithoutMovingOrigin()
     {
-        using var clock = new PaddedAudioGameplayClock(device.Path, -500, 1, true, 2000, 1000, BassFlags.Decode);
+        using var track = new AudioTrack(device.Path, new AudioPadding(2000, 1000));
+        track.ApplyRate(true);
+        var clock = new PaddedAudioGameplayClock(track, -500);
         clock.SetRate(1.5);
-        Assert.Equal(72000, Bass.ChannelGetAttribute(clock.Stream, ChannelAttribute.Frequency));
-        Assert.Equal(0, Bass.ChannelGetAttribute(clock.Stream, ChannelAttribute.Tempo));
+        Assert.Equal(72000, Bass.ChannelGetAttribute(track.Stream, ChannelAttribute.Frequency));
+        Assert.Equal(0, Bass.ChannelGetAttribute(track.Stream, ChannelAttribute.Tempo));
         clock.Update(new GameTime());
         Assert.Equal(-500, clock.RawTime, 5);
         clock.Seek(1250);
-        Assert.Equal(3250L * BytesPerMs, Bass.ChannelGetPosition(clock.Stream));
+        Assert.Equal(3250L * BytesPerMs, Bass.ChannelGetPosition(track.Stream));
     }
 
-    private static void Read(PaddedAudioGameplayClock clock, int milliseconds)
+    private static void Read(IAudioTrack track, PaddedAudioGameplayClock clock, int milliseconds)
     {
         var block = new byte[100 * BytesPerMs];
         for (var i = 0; i < milliseconds; i += 100)
-            Assert.Equal(block.Length, Bass.ChannelGetData(clock.Stream, block, block.Length));
+            Assert.Equal(block.Length, Bass.ChannelGetData(track.Stream, block, block.Length));
         clock.Update(new GameTime());
     }
 }

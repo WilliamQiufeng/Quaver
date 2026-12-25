@@ -163,10 +163,37 @@ public sealed class GameplayClockTests
         Assert.Throws<ArgumentOutOfRangeException>(() => audio.SetRate(rate));
     }
 
+    [Fact]
+    public void PaddedClockMapsTimeAndPreservesPlaybackIntentAcrossTheEnd()
+    {
+        using var track = new TestTrack { Padding = new AudioPadding(1000, 500) };
+        var clock = new PaddedAudioGameplayClock(track, -750);
+        Assert.Equal(250, track.Time);
+        Assert.Equal(3500, clock.SongLength);
+        clock.Play();
+        track.Time = 1100;
+        clock.Update(Frame(5));
+        Assert.Equal(100, clock.RawTime);
+        clock.SetRate(1.5);
+        Assert.Equal(1.5, track.Rate);
+        Assert.Equal(100, clock.RawTime);
+        clock.Seek(clock.EndTime);
+        Assert.True(track.IsPaused);
+        clock.Seek(-250);
+        Assert.True(track.IsPlaying);
+        Assert.Equal(750, track.Time);
+        clock.Pause();
+        clock.Seek(3800);
+        Assert.Equal(4800, track.Time);
+        Assert.True(track.IsPaused);
+        Assert.Equal(3800, clock.RawTime);
+    }
+
     // Audio progresses independently from GameTime, including during startup and stalls.
     private sealed class TestTrack : IAudioTrack
     {
         public double Time { get; set; }
+        public AudioPadding Padding { get; init; }
         public double Length { get; set; } = 5000;
         public float Rate { get; set; } = 1;
         public bool IsPlaying { get; private set; }
